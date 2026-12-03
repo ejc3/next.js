@@ -914,7 +914,25 @@ pub async fn compute_merged_modules(module_graph: Vc<ModuleGraph>) -> Result<Vc<
 
 #[cfg(test)]
 mod tests {
+    use turbo_rcstr::{RcStr, rcstr};
+    use turbo_tasks::ValueToString;
+    use turbo_tasks_backend::{BackendOptions, TurboTasksBackend, noop_backing_storage};
+    use turbo_tasks_fs::{FileSystem, FileSystemPath, VirtualFileSystem};
+
     use super::*;
+    use crate::{
+        asset::{Asset, AssetContent},
+        chunk::{ChunkItem, ChunkingContext},
+        ident::AssetIdent,
+        module::ModuleSideEffects,
+        module_graph::{
+            GraphEntries, ModuleGraphOptions, SingleModuleGraph,
+            chunk_group_info::{ChunkGroupEntry, EntryHeuristics},
+        },
+        reference::{ModuleReference, ModuleReferences},
+        resolve::ModuleResolveResult,
+        source::OptionSource,
+    };
 
     fn bitmap(bits: &[u32]) -> Bitset {
         bits.iter().copied().collect()
@@ -1060,5 +1078,588 @@ mod tests {
                 .is_empty()
             );
         }
+    }
+
+    /// The imports of every module of a test graph, each with whether the reference is hoisted.
+    #[turbo_tasks::value(shared)]
+    struct TestImports {
+        imports: FxHashMap<FileSystemPath, Vec<(FileSystemPath, bool)>>,
+    }
+
+    /// A mergeable module whose references are its imports in [`TestImports`].
+    #[turbo_tasks::value]
+    struct TestModule {
+        path: FileSystemPath,
+        imports: ResolvedVc<TestImports>,
+    }
+
+    #[turbo_tasks::value_impl]
+    impl TestModule {
+        #[turbo_tasks::function]
+        fn new(path: FileSystemPath, imports: ResolvedVc<TestImports>) -> Vc<Self> {
+            Self { path, imports }.cell()
+        }
+    }
+
+    #[turbo_tasks::value_impl]
+    impl Asset for TestModule {
+        #[turbo_tasks::function]
+        fn content(&self) -> Vc<AssetContent> {
+            panic!("TestModule::content shouldn't be called")
+        }
+    }
+
+    #[turbo_tasks::value_impl]
+    impl Module for TestModule {
+        #[turbo_tasks::function]
+        fn ident(&self) -> Vc<AssetIdent> {
+            AssetIdent::from_path(self.path.clone()).into_vc()
+        }
+
+        #[turbo_tasks::function]
+        fn source(&self) -> Vc<OptionSource> {
+            Vc::cell(None)
+        }
+
+        #[turbo_tasks::function]
+        async fn references(&self) -> Result<Vc<ModuleReferences>> {
+            let imports = self.imports.await?;
+            let references = match imports.imports.get(&self.path) {
+                Some(imports) => {
+                    imports
+                        .iter()
+                        .map(async |(path, hoisted)| {
+                            let module = TestModule::new(path.clone(), *self.imports)
+                                .to_resolved()
+                                .await?;
+                            Vc::upcast::<Box<dyn ModuleReference>>(
+                                TestReference {
+                                    module: ResolvedVc::upcast(module),
+                                    description: rcstr!("import"),
+                                    hoisted: *hoisted,
+                                }
+                                .cell(),
+                            )
+                            .to_resolved()
+                            .await
+                        })
+                        .try_join()
+                        .await?
+                }
+                None => vec![],
+            };
+            Ok(Vc::cell(references))
+        }
+
+        #[turbo_tasks::function]
+        fn side_effects(self: Vc<Self>) -> Vc<ModuleSideEffects> {
+            ModuleSideEffects::SideEffectful.cell()
+        }
+    }
+
+    #[turbo_tasks::value_impl]
+    impl MergeableModule for TestModule {
+        #[turbo_tasks::function]
+        async fn merge(
+            self: Vc<Self>,
+            modules: Vc<MergeableModulesExposed>,
+            entry_points: Vc<MergeableModules>,
+        ) -> Result<Vc<Box<dyn ChunkableModule>>> {
+            Ok(Vc::upcast(
+                TestMergedModule {
+                    modules: modules.to_resolved().await?,
+                    entry_points: entry_points.to_resolved().await?,
+                }
+                .cell(),
+            ))
+        }
+    }
+
+    /// What [`TestModule`]s are merged into: it records the arguments of `merge`.
+    #[turbo_tasks::value]
+    struct TestMergedModule {
+        modules: ResolvedVc<MergeableModulesExposed>,
+        entry_points: ResolvedVc<MergeableModules>,
+    }
+
+    #[turbo_tasks::value_impl]
+    impl Asset for TestMergedModule {
+        #[turbo_tasks::function]
+        fn content(&self) -> Vc<AssetContent> {
+            panic!("TestMergedModule::content shouldn't be called")
+        }
+    }
+
+    #[turbo_tasks::value_impl]
+    impl Module for TestMergedModule {
+        #[turbo_tasks::function]
+        fn ident(&self) -> Vc<AssetIdent> {
+            panic!("TestMergedModule::ident shouldn't be called")
+        }
+
+        #[turbo_tasks::function]
+        fn source(&self) -> Vc<OptionSource> {
+            Vc::cell(None)
+        }
+
+        #[turbo_tasks::function]
+        fn side_effects(self: Vc<Self>) -> Vc<ModuleSideEffects> {
+            ModuleSideEffects::SideEffectful.cell()
+        }
+    }
+
+    #[turbo_tasks::value_impl]
+    impl ChunkableModule for TestMergedModule {
+        #[turbo_tasks::function]
+        fn as_chunk_item(
+            self: Vc<Self>,
+            _module_graph: Vc<ModuleGraph>,
+            _chunking_context: Vc<Box<dyn ChunkingContext>>,
+        ) -> Vc<Box<dyn ChunkItem>> {
+            panic!("TestMergedModule::as_chunk_item shouldn't be called")
+        }
+    }
+
+    #[turbo_tasks::value]
+    #[derive(ValueToString)]
+    #[value_to_string(self.description)]
+    struct TestReference {
+        module: ResolvedVc<Box<dyn Module>>,
+        description: RcStr,
+        hoisted: bool,
+    }
+
+    #[turbo_tasks::value_impl]
+    impl ModuleReference for TestReference {
+        #[turbo_tasks::function]
+        fn resolve_reference(&self) -> Vc<ModuleResolveResult> {
+            *ModuleResolveResult::module(self.module)
+        }
+
+        fn chunking_type(&self) -> Option<ChunkingType> {
+            Some(ChunkingType::Parallel {
+                inherit_async: true,
+                hoisted: self.hoisted,
+            })
+        }
+    }
+
+    /// A test graph: every entry is the entry of a chunk group of its own, and every module lists
+    /// its imports in order, each with whether the reference is hoisted.
+    type TestGraph = (Vec<RcStr>, Vec<(RcStr, Vec<(RcStr, bool)>)>);
+
+    /// One merged module: its modules in execution order, each with whether it is exposed to
+    /// modules outside of the merged module ([`MergeableModuleExposure::External`]), and its
+    /// entry points.
+    type MergedList = (Vec<(RcStr, bool)>, Vec<RcStr>);
+
+    #[turbo_tasks::value(shared)]
+    struct TestMergeResult {
+        /// Sorted, so the result does not depend on the order `merge` was called in.
+        lists: Vec<MergedList>,
+    }
+
+    /// Builds the graph, runs [`compute_merged_modules`] on it and returns what was merged.
+    #[turbo_tasks::function(operation, root)]
+    async fn merge_test_operation(
+        entries: Vec<RcStr>,
+        imports: Vec<(RcStr, Vec<(RcStr, bool)>)>,
+    ) -> Result<Vc<TestMergeResult>> {
+        let fs = VirtualFileSystem::new_with_name(rcstr!("test"));
+        let root = fs.root().await?;
+
+        let mut names = entries.clone();
+        let mut import_map = FxHashMap::default();
+        for (from, to) in imports {
+            names.push(from.clone());
+            names.extend(to.iter().map(|(to, _)| to.clone()));
+            import_map.insert(
+                root.join(from.as_str())?,
+                to.iter()
+                    .map(|(to, hoisted)| Ok((root.join(to.as_str())?, *hoisted)))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+        }
+        names.sort();
+        names.dedup();
+        let imports = TestImports {
+            imports: import_map,
+        }
+        .cell();
+        let module = async |name: &RcStr| {
+            anyhow::Ok(ResolvedVc::upcast::<Box<dyn Module>>(
+                TestModule::new(root.join(name.as_str())?, imports)
+                    .to_resolved()
+                    .await?,
+            ))
+        };
+
+        let chunk_groups = entries
+            .iter()
+            .map(async |entry| {
+                Ok(ChunkGroupEntry::Entry {
+                    modules: vec![module(entry).await?],
+                    heuristics: EntryHeuristics::default(),
+                })
+            })
+            .try_join()
+            .await?;
+        let graph = SingleModuleGraph::new_with_entries(
+            GraphEntries::from_chunk_groups(chunk_groups).resolved_cell(),
+            ModuleGraphOptions {
+                include_mergeable: true,
+                ..Default::default()
+            },
+        );
+        let merged = ModuleGraph::from_graphs(vec![graph], None)
+            .connect()
+            .merged_modules()
+            .await?;
+
+        let name_of = async |module: ResolvedVc<Box<dyn MergeableModule>>| {
+            anyhow::Ok(module.ident().await?.path.path.clone())
+        };
+        let mut lists = Vec::new();
+        for name in &names {
+            let Some(Some(replacement)) = merged.should_replace_module(module(name).await?).await?
+            else {
+                continue;
+            };
+            let replacement = ResolvedVc::try_downcast_type::<TestMergedModule>(replacement)
+                .context("test modules are merged into a TestMergedModule")?
+                .await?;
+            let modules = replacement
+                .modules
+                .await?
+                .iter()
+                .map(async |&(module, exposure)| {
+                    Ok((
+                        name_of(module).await?,
+                        exposure == MergeableModuleExposure::External,
+                    ))
+                })
+                .try_join()
+                .await?;
+            let entry_points = replacement
+                .entry_points
+                .await?
+                .iter()
+                .map(|&module| name_of(module))
+                .try_join()
+                .await?;
+            // A merged module replaces the last module of its list.
+            assert_eq!(modules.last().map(|(last, _)| last), Some(name));
+            lists.push((modules, entry_points));
+        }
+        lists.sort();
+        Ok(TestMergeResult { lists }.cell())
+    }
+
+    /// Checks what the reconciliation in [`compute_merged_modules`] has to guarantee for a graph
+    /// of mergeable modules, whichever way it gets there: every module is in at most one merged
+    /// list, and a module is exposed exactly when it is the entry of a chunk group or a module
+    /// outside of its list references it. (A module that was not merged is a list by itself.)
+    fn check_merged_lists(graph: &TestGraph, lists: &[MergedList], context: &str) {
+        let (entries, imports) = graph;
+        let imports = imports
+            .iter()
+            .map(|(from, to)| (from, to))
+            .collect::<FxHashMap<_, _>>();
+        let mut reachable = FxHashSet::default();
+        let mut queue = entries.iter().collect::<Vec<_>>();
+        while let Some(module) = queue.pop() {
+            if reachable.insert(module) {
+                queue.extend(
+                    imports
+                        .get(module)
+                        .into_iter()
+                        .flat_map(|to| to.iter())
+                        .map(|(to, _)| to),
+                );
+            }
+        }
+
+        let mut list_of = FxHashMap::default();
+        for (i, (modules, entry_points)) in lists.iter().enumerate() {
+            assert!(
+                modules.len() >= 2,
+                "a merged list has several modules ({context})"
+            );
+            assert!(
+                !entry_points.is_empty()
+                    && entry_points
+                        .iter()
+                        .all(|entry_point| modules.iter().any(|(module, _)| module == entry_point)),
+                "the entry points {entry_points:?} are modules of the list {modules:?} ({context})"
+            );
+            for (module, _) in modules {
+                assert!(
+                    reachable.contains(module),
+                    "{module} is not in the graph ({context})"
+                );
+                assert_eq!(
+                    list_of.insert(module, i),
+                    None,
+                    "{module} is in two merged lists ({context})"
+                );
+            }
+        }
+
+        for (i, (modules, _)) in lists.iter().enumerate() {
+            for (module, exposed) in modules {
+                let referenced_from_outside = reachable.iter().any(|&referrer| {
+                    referrer != module
+                        && list_of.get(referrer) != Some(&i)
+                        && imports
+                            .get(referrer)
+                            .is_some_and(|to| to.iter().any(|(to, _)| to == module))
+                });
+                assert_eq!(
+                    *exposed,
+                    entries.contains(module) || referenced_from_outside,
+                    "exposure of {module} in {modules:?} of {lists:?} ({context})"
+                );
+            }
+        }
+    }
+
+    fn test_graph(entries: &[&str], imports: &[(&str, &[&str])]) -> TestGraph {
+        (
+            entries.iter().map(|&entry| entry.into()).collect(),
+            imports
+                .iter()
+                .map(|&(from, to)| {
+                    (
+                        from.into(),
+                        to.iter().map(|&to| (to.into(), true)).collect(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn merged_lists(lists: &[(&[(&str, bool)], &[&str])]) -> Vec<MergedList> {
+        lists
+            .iter()
+            .map(|&(modules, entry_points)| {
+                (
+                    modules
+                        .iter()
+                        .map(|&(module, exposed)| (module.into(), exposed))
+                        .collect(),
+                    entry_points.iter().map(|&module| module.into()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Chunk groups that hold the same modules in different orders: the lists are split until
+    /// every module is in one list, and a module referenced across a split is exposed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compute_merged_modules_splits_lists_shared_by_chunk_groups() {
+        let cases: Vec<(&str, TestGraph, Vec<MergedList>)> = vec![
+            (
+                "one chunk group: everything below the entry is one list",
+                test_graph(
+                    &["e1.js"],
+                    &[("e1.js", &["a.js", "c.js"]), ("c.js", &["a.js", "b.js"])],
+                ),
+                merged_lists(&[(
+                    &[
+                        ("a.js", false),
+                        ("b.js", false),
+                        ("c.js", false),
+                        ("e1.js", true),
+                    ],
+                    &["e1.js"],
+                )]),
+            ),
+            (
+                // The lists are b1 b2 c1 c2 a1 a2 and c1 c2 b1 b2 a1 a2. The first split is
+                // around "c1 c2", with "b1 b2" before and "a1 a2" after it in the first list.
+                // a2 references c1 (from "after" into "common") and b1 (from "after" into
+                // "before"), which exposes them.
+                "three runs in a different order, with references across the splits",
+                test_graph(
+                    &["e1.js", "e2.js"],
+                    &[
+                        ("e1.js", &["b2.js", "c2.js", "a2.js"]),
+                        ("e2.js", &["c2.js", "b2.js", "a2.js"]),
+                        ("b2.js", &["b1.js"]),
+                        ("c2.js", &["c1.js"]),
+                        ("a2.js", &["a1.js", "c1.js", "b1.js"]),
+                    ],
+                ),
+                merged_lists(&[
+                    (&[("a1.js", false), ("a2.js", true)], &["a2.js"]),
+                    (&[("b1.js", true), ("b2.js", true)], &["b2.js"]),
+                    (&[("c1.js", true), ("c2.js", true)], &["c2.js"]),
+                ]),
+            ),
+            (
+                "the same runs without the references across the splits",
+                test_graph(
+                    &["e1.js", "e2.js"],
+                    &[
+                        ("e1.js", &["b2.js", "c2.js", "a2.js"]),
+                        ("e2.js", &["c2.js", "b2.js", "a2.js"]),
+                        ("b2.js", &["b1.js"]),
+                        ("c2.js", &["c1.js"]),
+                        ("a2.js", &["a1.js"]),
+                    ],
+                ),
+                merged_lists(&[
+                    (&[("a1.js", false), ("a2.js", true)], &["a2.js"]),
+                    (&[("b1.js", false), ("b2.js", true)], &["b2.js"]),
+                    (&[("c1.js", false), ("c2.js", true)], &["c2.js"]),
+                ]),
+            ),
+            (
+                "two entries reach a, b and c in an order that leaves no run of two",
+                test_graph(
+                    &["e1.js", "e2.js"],
+                    &[
+                        ("e1.js", &["a.js", "c.js"]),
+                        ("e2.js", &["b.js", "c.js"]),
+                        ("c.js", &["a.js", "b.js"]),
+                    ],
+                ),
+                merged_lists(&[]),
+            ),
+            (
+                "a cycle entered from both sides",
+                test_graph(
+                    &["e1.js", "e2.js"],
+                    &[
+                        ("e1.js", &["a.js"]),
+                        ("e2.js", &["b.js"]),
+                        ("a.js", &["b.js", "x.js"]),
+                        ("b.js", &["a.js", "y.js"]),
+                    ],
+                ),
+                merged_lists(&[
+                    (&[("x.js", false), ("a.js", true)], &["a.js"]),
+                    (&[("y.js", false), ("b.js", true)], &["b.js"]),
+                ]),
+            ),
+            (
+                "three chunk groups, and references back into an earlier part",
+                test_graph(
+                    &["e1.js", "e2.js", "e3.js"],
+                    &[
+                        ("e1.js", &["a.js", "b.js", "c.js", "d.js", "f.js"]),
+                        ("e2.js", &["a.js", "b.js", "c.js", "f.js", "d.js"]),
+                        ("e3.js", &["c.js", "a.js", "b.js", "d.js", "f.js"]),
+                        ("d.js", &["a.js"]),
+                        ("f.js", &["b.js", "d.js"]),
+                        ("b.js", &["a.js"]),
+                    ],
+                ),
+                merged_lists(&[
+                    (&[("a.js", true), ("b.js", true)], &["a.js", "b.js"]),
+                    (&[("d.js", true), ("f.js", true)], &["f.js"]),
+                ]),
+            ),
+        ];
+
+        let tt = turbo_tasks::TurboTasks::new(TurboTasksBackend::new(
+            BackendOptions::default(),
+            noop_backing_storage(),
+        ));
+        tt.run_once(async move {
+            for (name, graph, expected) in cases {
+                let result = merge_test_operation(graph.0.clone(), graph.1.clone())
+                    .read_strongly_consistent()
+                    .await?;
+                check_merged_lists(&graph, &result.lists, name);
+                assert_eq!(result.lists, expected, "{name}");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A deterministic pseudo-random graph: 2 to 4 entries importing some of 4 to 12 modules in a
+    /// random order, and modules importing each other, mostly forward and sometimes back (which
+    /// makes cycles). One reference in eight is not hoisted, which starts a new group.
+    fn generate_graph(seed: u64) -> TestGraph {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |bound: usize| {
+            // xorshift64
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let entry_count = 2 + next(3);
+        let module_count = 4 + next(9);
+        let module = |i: usize| RcStr::from(format!("m{i:02}.js"));
+        let mut imports = Vec::new();
+        for entry in 0..entry_count {
+            let mut to: Vec<(RcStr, bool)> = Vec::new();
+            for _ in 0..1 + next(4) {
+                let target = module(next(module_count));
+                if to.iter().all(|(module, _)| *module != target) {
+                    to.push((target, next(8) != 0));
+                }
+            }
+            imports.push((RcStr::from(format!("e{entry}.js")), to));
+        }
+        for i in 0..module_count {
+            let mut to: Vec<(RcStr, bool)> = Vec::new();
+            for _ in 0..next(4) {
+                let target = if i + 1 < module_count && next(4) != 0 {
+                    i + 1 + next(module_count - i - 1)
+                } else {
+                    next(module_count)
+                };
+                let target = module(target);
+                if target != module(i) && to.iter().all(|(module, _)| *module != target) {
+                    to.push((target, next(8) != 0));
+                }
+            }
+            imports.push((module(i), to));
+        }
+        (
+            (0..entry_count)
+                .map(|entry| RcStr::from(format!("e{entry}.js")))
+                .collect(),
+            imports,
+        )
+    }
+
+    /// On generated graphs, every module is in at most one merged list, and exactly the modules
+    /// referenced from outside of their list are exposed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compute_merged_modules_exposes_references_between_lists() {
+        let tt = turbo_tasks::TurboTasks::new(TurboTasksBackend::new(
+            BackendOptions::default(),
+            noop_backing_storage(),
+        ));
+        tt.run_once(async move {
+            let mut merged_lists = 0;
+            let mut exposed_shared = 0;
+            for seed in 1..=400 {
+                let graph = generate_graph(seed);
+                let result = merge_test_operation(graph.0.clone(), graph.1.clone())
+                    .read_strongly_consistent()
+                    .await?;
+                check_merged_lists(&graph, &result.lists, &format!("seed {seed}: {graph:?}"));
+                merged_lists += result.lists.len();
+                exposed_shared += result
+                    .lists
+                    .iter()
+                    .flat_map(|(modules, _)| modules)
+                    .filter(|(_, exposed)| *exposed)
+                    .count();
+            }
+            // The graphs are not degenerate: modules are merged, and some of them are exposed.
+            assert!(merged_lists > 400, "{merged_lists} merged lists");
+            assert!(exposed_shared > 400, "{exposed_shared} exposed modules");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }
