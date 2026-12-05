@@ -3540,7 +3540,11 @@ pub mod tests {
                         .map(async |p| {
                             Vc::upcast::<Box<dyn ModuleReference>>(MockModuleReference::new(
                                 mock_module(p.clone(), *self.repo).to_resolved().await?,
-                                rcstr!("normal-dep"),
+                                if p.file_name().starts_with("pure") {
+                                    rcstr!("evaluation-dep")
+                                } else {
+                                    rcstr!("normal-dep")
+                                },
                                 repo.chunking_types
                                     .get(&(self.path.clone(), p.clone()))
                                     .cloned()
@@ -3561,14 +3565,19 @@ pub mod tests {
             Ok(Vc::cell(references))
         }
         #[turbo_tasks::function]
-        fn side_effects(self: Vc<Self>) -> Vc<ModuleSideEffects> {
-            ModuleSideEffects::SideEffectful.cell()
+        fn side_effects(&self) -> Vc<ModuleSideEffects> {
+            if self.path.file_name().starts_with("pure") {
+                ModuleSideEffects::SideEffectFree.cell()
+            } else {
+                ModuleSideEffects::SideEffectful.cell()
+            }
         }
     }
 
     /// Creates the mock module for `path`. Files named `collect*.js` become collecting modules
     /// (namespace `ns`), files named `proxy*.js` activatable modules, everything else a plain
-    /// [`MockModule`].
+    /// [`MockModule`]. A [`MockModule`] named `pure*.js` is free of side effects and is referenced
+    /// only for its evaluation, so the reference to it is unused.
     fn mock_module(path: FileSystemPath, repo: Vc<TestRepo>) -> Vc<Box<dyn Module>> {
         if path.file_name().starts_with("collect") {
             Vc::upcast(MockCollectingModule::new(path, repo))
@@ -3734,6 +3743,18 @@ pub mod tests {
 
         fn chunking_type(&self) -> Option<ChunkingType> {
             Some(self.chunking_type.clone())
+        }
+
+        fn binding_usage(&self) -> BindingUsage {
+            if self.description.as_str() == "evaluation-dep" {
+                BindingUsage {
+                    import: crate::resolve::ImportUsage::TopLevel,
+                    export: crate::resolve::ExportUsage::Evaluation,
+                    required: false,
+                }
+            } else {
+                BindingUsage::default()
+            }
         }
     }
 
@@ -5684,6 +5705,202 @@ pub mod tests {
                 task_executions("ChunkGroupInfo::get_async_loader_ancestor_chunk_groups"),
                 loaders1,
                 "the loader chunk groups of `a.js` must not be recomputed"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// The step, read through `hops` tasks in a row. Each one is invalidated only once the one
+    /// before it has written the new step, so a task that reads the last one learns of a new step
+    /// after everything that reads the step directly has run.
+    #[turbo_tasks::function]
+    async fn test_step_after_hops(step: ResolvedVc<TestStep>, hops: u32) -> Result<Vc<u32>> {
+        Ok(Vc::cell(if hops == 0 {
+            *step.await?.get()
+        } else {
+            *test_step_after_hops(*step, hops - 1).await?
+        }))
+    }
+
+    /// A module with the references of `early` until the step is 2 and those of `late` from then
+    /// on. It reads the step through [`test_step_after_hops`], and its references task calls those
+    /// tasks itself, so they belong to every graph that holds the module: reading such a graph
+    /// strongly consistently waits for them.
+    #[turbo_tasks::value]
+    struct MockLateModule {
+        step: ResolvedVc<TestStep>,
+        early: ResolvedVc<MockModule>,
+        late: ResolvedVc<MockModule>,
+    }
+
+    #[turbo_tasks::value_impl]
+    impl MockLateModule {
+        #[turbo_tasks::function]
+        fn new(
+            step: ResolvedVc<TestStep>,
+            early: ResolvedVc<MockModule>,
+            late: ResolvedVc<MockModule>,
+        ) -> Vc<Self> {
+            Self { step, early, late }.cell()
+        }
+    }
+
+    #[turbo_tasks::value_impl]
+    impl Asset for MockLateModule {
+        #[turbo_tasks::function]
+        fn content(&self) -> Vc<AssetContent> {
+            panic!("MockLateModule::content shouldn't be called")
+        }
+    }
+
+    #[turbo_tasks::value_impl]
+    impl Module for MockLateModule {
+        #[turbo_tasks::function]
+        fn ident(&self) -> Vc<AssetIdent> {
+            self.early.ident()
+        }
+
+        #[turbo_tasks::function]
+        fn source(&self) -> Vc<crate::source::OptionSource> {
+            Vc::cell(None)
+        }
+
+        #[turbo_tasks::function]
+        async fn references(&self) -> Result<Vc<ModuleReferences>> {
+            Ok(if *test_step_after_hops(*self.step, 256).await? >= 2 {
+                self.late.references()
+            } else {
+                self.early.references()
+            })
+        }
+
+        #[turbo_tasks::function]
+        fn side_effects(self: Vc<Self>) -> Vc<ModuleSideEffects> {
+            ModuleSideEffects::SideEffectful.cell()
+        }
+    }
+
+    /// Two graphs, as an app has one per group of entries: the first holds `a.js`, the second
+    /// `d.js`, and the unused reference edges are computed over both. `a.js` references `pure.js`
+    /// only to evaluate it and `pure.js` has no side effects, so that reference is unused. From
+    /// step 2 on, `a.js` also references `c.js` and `pure2.js`. The second graph changes at step 2
+    /// as well, but late (`d.js` is a [`MockLateModule`]): the first graph is rebuilt long before
+    /// the unused reference edges of both graphs are known again.
+    #[turbo_tasks::function(operation, root)]
+    async fn unused_reference_test_graph(step: ResolvedVc<TestStep>) -> Result<Vc<ModuleGraph>> {
+        let fs = VirtualFileSystem::new_with_name(rcstr!("test"));
+        let root = fs.root().await?;
+        let dependencies = if *step.await?.get() >= 2 {
+            vec!["c.js", "pure.js", "pure2.js", "b.js"]
+        } else {
+            vec!["pure.js", "b.js"]
+        };
+        let repo = TestRepo::new(&root, [("a.js", dependencies)]);
+        let d_path = root.join("d.js")?;
+        let d_early = TestRepo::new(&root, [("d.js", vec!["pure3.js"])]);
+        let d_late = TestRepo::new(&root, [("d.js", vec!["e.js", "pure3.js", "pure4.js"])]);
+        let a = Vc::upcast::<Box<dyn Module>>(MockModule::new(root.join("a.js")?, repo))
+            .to_resolved()
+            .await?;
+        let d = Vc::upcast::<Box<dyn Module>>(MockLateModule::new(
+            *step,
+            MockModule::new(d_path.clone(), d_early),
+            MockModule::new(d_path, d_late),
+        ))
+        .to_resolved()
+        .await?;
+        let entry = |module| {
+            GraphEntries::from_chunk_groups(vec![ChunkGroupEntry::Entry {
+                modules: vec![module],
+                heuristics: EntryHeuristics::default(),
+            }])
+            .resolved_cell()
+        };
+        let options = ModuleGraphOptions {
+            // compute_binding_usage_info reads both from the graph
+            include_binding_usage: true,
+            include_side_effects: true,
+            ..Default::default()
+        };
+        let first = SingleModuleGraph::new_with_entries(entry(a), options);
+        let second = SingleModuleGraph::new_with_entries_visited(
+            entry(d),
+            VisitedModules::from_graph(first),
+            options,
+        );
+        let graphs = vec![first, second];
+        let binding_usage = binding_usage_info::compute_binding_usage_info(
+            ModuleGraph::from_graphs(graphs.clone(), None),
+            // remove_unused_imports
+            true,
+            // drop_unused_module_data
+            false,
+        );
+        Ok(ModuleGraph::from_graphs(graphs, Some(binding_usage)).connect())
+    }
+
+    /// The file names of the modules that a traversal of the first layer of `graph` visits. It
+    /// holds the graph as a cell, as the tasks of an app do, so it is not a task that waits for
+    /// the graph's own task: a changed layer runs it again at once.
+    #[turbo_tasks::function]
+    async fn first_layer_modules(graph: ResolvedVc<ModuleGraph>) -> Result<Vc<Vec<RcStr>>> {
+        let layers = graph.iter_graphs().await?;
+        let layer = layers[0].connect().await?;
+        let mut modules = Vec::new();
+        layer.traverse_edges_bfs(layer.all_chunk_group_entry_modules(), |_, module| {
+            modules.push(module);
+            Ok(GraphTraversalAction::Continue)
+        })?;
+        let mut names = modules
+            .into_iter()
+            .map(async |module| Ok(RcStr::from(module.ident().await?.path.file_name())))
+            .try_join()
+            .await?;
+        names.sort();
+        names.dedup();
+        Ok(Vc::cell(names))
+    }
+
+    #[turbo_tasks::function(operation, root)]
+    async fn layer_modules_operation(step: ResolvedVc<TestStep>) -> Result<Vc<Vec<RcStr>>> {
+        let graph = unused_reference_test_graph(step)
+            .resolve()
+            .strongly_consistent()
+            .await?;
+        Ok(first_layer_modules(*graph))
+    }
+
+    /// A layer consists of one graph and the unused reference edges, which are computed over all
+    /// graphs. When the graphs change, a task that reads a layer runs once, on the new graph with
+    /// its own edges, and not a first time on the new graph with edges computed for other graphs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_module_graph_layer_is_read_once_per_graph_change() {
+        run_turbo_test(async {
+            turbo_tasks::turbo_tasks().task_statistics().enable();
+            let step_op = test_step_operation();
+            let step_vc = step_op.resolve().strongly_consistent().await?;
+            let step = step_op.read_strongly_consistent().await?;
+            step.set(1);
+
+            let modules = layer_modules_operation(step_vc);
+            assert_eq!(
+                *modules.read_strongly_consistent().await?,
+                vec![rcstr!("a.js"), rcstr!("b.js")],
+                "the unused reference to `pure.js` is not followed"
+            );
+            let reads = task_executions("first_layer_modules");
+            assert_eq!(reads, 1);
+
+            step.set(2);
+            assert_eq!(
+                *modules.read_strongly_consistent().await?,
+                vec![rcstr!("a.js"), rcstr!("b.js"), rcstr!("c.js")]
+            );
+            assert_eq!(
+                task_executions("first_layer_modules"),
+                reads + 1,
+                "the layer must be read once after the graphs changed"
             );
             Ok(())
         })
