@@ -1152,8 +1152,24 @@ pub struct ModuleGraphLayer {
 
 #[turbo_tasks::value_impl]
 impl ModuleGraphLayer {
+    /// Reads the layer strongly consistently, as [`ModuleGraph::from_graphs`] reads its graph.
+    /// A plain read of the binding usage returns the previous build's unused reference edges
+    /// while `compute_binding_usage_info` is not yet known to be stale, and those edge indices
+    /// belong to the previous graph.
     #[turbo_tasks::function(operation, root)]
     async fn new(
+        graph: OperationVc<SingleModuleGraph>,
+        graph_idx: u32,
+        binding_usage: Option<OperationVc<BindingUsageInfo>>,
+    ) -> Result<Vc<Self>> {
+        let layer = Self::new_inner(graph, graph_idx, binding_usage)
+            .read_strongly_consistent()
+            .await?;
+        Ok(ReadRef::cell(layer))
+    }
+
+    #[turbo_tasks::function(operation, root)]
+    async fn new_inner(
         graph: OperationVc<SingleModuleGraph>,
         graph_idx: u32,
         binding_usage: Option<OperationVc<BindingUsageInfo>>,
