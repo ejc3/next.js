@@ -142,7 +142,19 @@ async fn derived_isolated_merged_groups(
         }
     }
 
-    Ok(groups.into_values().collect())
+    let groups: SmallVec<[ChunkGroupKey; 1]> = groups.into_values().collect();
+    if groups.len() <= 1 {
+        return Ok(groups);
+    }
+    // The references every route shares are in one merged group per route, all with the same
+    // entries. Chunk one of them: the list and the availability that follows from it then stay the
+    // same when a route is added, and so do the chunk groups of every route chunked after it.
+    Ok(chunk_group_info
+        .distinct_isolated_merged_groups(groups)
+        .await?
+        .iter()
+        .cloned()
+        .collect())
 }
 
 fn client_references_by_server_component(

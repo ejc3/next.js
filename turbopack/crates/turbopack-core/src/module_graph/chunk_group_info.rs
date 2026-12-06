@@ -6,6 +6,7 @@ use either::Either;
 use indexmap::map::Entry;
 use petgraph::{algo::tarjan_scc, graphmap::DiGraphMap};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use tracing::Instrument;
 use turbo_bitset::Bitset;
 use turbo_rcstr::RcStr;
@@ -122,6 +123,10 @@ pub struct ChunkGroupSummaries(Vec<ChunkGroupSummary>);
 
 #[turbo_tasks::value(transparent)]
 pub struct OptionChunkGroupSummary(Option<ChunkGroupSummary>);
+
+/// A list of chunk group keys, see [`ChunkGroupInfo::distinct_isolated_merged_groups`].
+#[turbo_tasks::value(transparent)]
+pub struct ChunkGroupKeys(Vec<ChunkGroupKey>);
 
 /// Indices of chunk groups in [`ChunkGroupInfo::chunk_groups`].
 #[turbo_tasks::value(transparent)]
@@ -363,6 +368,46 @@ impl ChunkGroupInfo {
             .collect::<Result<_>>()?;
         drop(chunk_groups);
         Ok(Vc::cell(result))
+    }
+
+    /// `keys` without every isolated merged chunk group that has the merge tag and the entries of
+    /// an earlier one in the list.
+    ///
+    /// The modules of a merged chunk group are the ones its entries reach. Two isolated merged
+    /// groups with the same merge tag and the same entries therefore hold the same modules,
+    /// whatever their parents are: chunking both gives the chunks of one, and a module is in one
+    /// exactly when it is in the other, so each makes the same modules available.
+    ///
+    /// A caller that chunks many such groups together (the client references every route shares
+    /// form one group per route) chunks the result instead. That list, and the availability that
+    /// follows from it, stays the same when another such group appears.
+    #[turbo_tasks::function]
+    pub async fn distinct_isolated_merged_groups(
+        self: Vc<Self>,
+        keys: SmallVec<[ChunkGroupKey; 1]>,
+    ) -> Result<Vc<ChunkGroupKeys>> {
+        let indices = self.chunk_group_indices().keyed_reader().await?;
+        let chunk_groups = self.chunk_groups().keyed_reader().await?;
+        let mut seen = FxHashSet::default();
+        let mut distinct = Vec::new();
+        for key in keys {
+            if matches!(key, ChunkGroupKey::IsolatedMerged { .. }) {
+                let index = *indices
+                    .get(&key)
+                    .context("isolated merged chunk group is not a chunk group of the graph")?;
+                if let ChunkGroup::IsolatedMerged {
+                    merge_tag, entries, ..
+                } = keyed_chunk_group_at(&chunk_groups, index as usize)?
+                    && !seen.insert((merge_tag, entries))
+                {
+                    continue;
+                }
+            }
+            distinct.push(key);
+        }
+        drop(chunk_groups);
+        drop(indices);
+        Ok(Vc::cell(distinct))
     }
 
     /// Returns the indices of the chunk groups containing loaders of `module`, including their
