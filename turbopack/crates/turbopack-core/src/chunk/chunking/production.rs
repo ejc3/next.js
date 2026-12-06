@@ -188,6 +188,34 @@ pub async fn make_production_chunks(
                 .await?;
             }
         } else {
+            // The merging below counts and intersects the chunk groups of the candidates, and a
+            // `Bitset` does both word by word over the range of numbers it spans. So the sets
+            // get the numbers `0..n` of the chunk groups that occur in this call, in the same
+            // order, and the heuristics are looked up by those numbers: the result stays the
+            // same, and the cost no longer depends on how far apart the numbers of the chunk
+            // groups are.
+            let mut occurring = Bitset::new();
+            for key in grouped_chunk_items.keys() {
+                if let Some(chunk_groups) = **key {
+                    occurring |= chunk_groups;
+                }
+            }
+            let mut local_numbers = FxHashMap::default();
+            let mut clusters = Vec::new();
+            for (local, number) in occurring.iter().enumerate() {
+                local_numbers.insert(number, local as u32);
+                clusters.push(
+                    heuristics
+                        .clusters
+                        .get(number as usize)
+                        .map_or(&[][..], |clusters| &**clusters),
+                );
+            }
+            let priority_routes = heuristics
+                .priority_routes
+                .iter()
+                .filter_map(|number| local_numbers.get(&number).copied())
+                .collect::<Bitset>();
             let mut heap = grouped_chunk_items
                 .into_iter()
                 .map(
@@ -211,7 +239,14 @@ pub async fn make_production_chunks(
                             }],
                             chunk_items,
                             batch_groups: batch_group.into_iter().collect(),
-                            chunk_groups: key.map(Cow::Borrowed),
+                            chunk_groups: key.map(|chunk_groups| {
+                                Cow::Owned(
+                                    chunk_groups
+                                        .iter()
+                                        .map(|number| local_numbers[&number])
+                                        .collect(),
+                                )
+                            }),
                         }
                     },
                 )
@@ -297,7 +332,7 @@ pub async fn make_production_chunks(
 
                 // If chunk group clusters are configured in `next.config.js` and the patterns
                 // match at least one route.
-                let has_clusters = heuristics.clusters.iter().any(|c| !c.is_empty());
+                let has_clusters = clusters.iter().any(|c| !c.is_empty());
 
                 let mut iterations = 0;
                 while chunks_to_merge.len() > 1 {
@@ -393,7 +428,7 @@ pub async fn make_production_chunks(
                                 // if there is one chunk group in `o_groups` that is used by a
                                 // priority route, we should prioritise merging these two chunk
                                 // items.
-                                is_priority_route = !o.is_disjoint(&heuristics.priority_routes);
+                                is_priority_route = !o.is_disjoint(&priority_routes);
 
                                 if has_clusters {
                                     let x = &**a - &o; // a_rem groups: load only chunk A
@@ -404,7 +439,7 @@ pub async fn make_production_chunks(
                                         FxHashMap::default();
                                     for set in [&x, &y, &o] {
                                         for index in set.iter() {
-                                            for &c in &heuristics.clusters[index as usize] {
+                                            for &c in clusters[index as usize] {
                                                 cluster_groups.entry(c).or_default().insert(index);
                                             }
                                         }
@@ -414,7 +449,7 @@ pub async fn make_production_chunks(
                                     // clusters (excluding `index` itself) so each pair counts once.
                                     let pairs_with = |index: u32| {
                                         let mut p = Bitset::new();
-                                        for &c in &heuristics.clusters[index as usize] {
+                                        for &c in clusters[index as usize] {
                                             if let Some(groups) = cluster_groups.get(&c) {
                                                 p |= groups;
                                             }
