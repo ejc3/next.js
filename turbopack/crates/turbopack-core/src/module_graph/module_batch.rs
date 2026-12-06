@@ -1,13 +1,36 @@
 use std::fmt::Debug;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bincode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use turbo_bitset::Bitset;
 use turbo_rcstr::RcStr;
 use turbo_tasks::{ReadRef, ResolvedVc, TryJoinIterExt, Vc};
 
-use crate::{chunk::ChunkableModule, module::Module};
+use crate::{
+    chunk::ChunkableModule, module::Module, module_graph::chunk_group_info::ModuleToChunkGroups,
+};
+
+/// Where the chunk groups of a batch or batch group are read from: the module graph's keyed
+/// module -> chunk groups map and one module of the batch. All modules of a batch (and all items
+/// of a batch group) are in the same chunk groups.
+///
+/// This is the task input of [`ModuleBatch::new`] and [`ModuleBatchGroup::new`] in place of the
+/// chunk groups themselves, which are indices into one numbering of the chunk groups: adding a
+/// chunk group renumbers them and adds a member to the set of every module it shares, and either
+/// would make the same modules a new batch.
+pub type ChunkGroupsSource = (
+    ResolvedVc<ModuleToChunkGroups>,
+    ResolvedVc<Box<dyn Module>>,
+);
+
+async fn read_chunk_groups((map, module): ChunkGroupsSource) -> Result<Bitset> {
+    Ok((*map
+        .get(&module)
+        .await?
+        .context("all modules need to have chunk group info")?)
+    .clone())
+}
 
 #[turbo_tasks::task_input]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
@@ -89,20 +112,26 @@ impl Debug for IdentStrings {
 pub struct ModuleBatch {
     pub modules: Box<[ResolvedVc<Box<dyn ChunkableModule>>]>,
     pub chunk_groups: Option<Bitset>,
+    pub chunk_groups_source: Option<ChunkGroupsSource>,
 }
 
 #[turbo_tasks::value_impl]
 impl ModuleBatch {
     #[turbo_tasks::function]
-    pub fn new(
+    pub async fn new(
         modules: Box<[ResolvedVc<Box<dyn ChunkableModule>>]>,
-        chunk_groups: Option<Bitset>,
-    ) -> Vc<Self> {
-        Self {
+        chunk_groups_source: Option<ChunkGroupsSource>,
+    ) -> Result<Vc<Self>> {
+        let chunk_groups = match chunk_groups_source {
+            Some(source) => Some(read_chunk_groups(source).await?),
+            None => None,
+        };
+        Ok(Self {
             modules,
             chunk_groups,
+            chunk_groups_source,
         }
-        .cell()
+        .cell())
     }
 
     #[turbo_tasks::function]
@@ -121,17 +150,22 @@ impl ModuleBatch {
 pub struct ModuleBatchGroup {
     pub items: Vec<ModuleOrBatch>,
     pub chunk_groups: Bitset,
+    pub chunk_groups_source: ChunkGroupsSource,
 }
 
 #[turbo_tasks::value_impl]
 impl ModuleBatchGroup {
     #[turbo_tasks::function]
-    pub fn new(items: Vec<ModuleOrBatch>, chunk_groups: Bitset) -> Vc<Self> {
-        Self {
+    pub async fn new(
+        items: Vec<ModuleOrBatch>,
+        chunk_groups_source: ChunkGroupsSource,
+    ) -> Result<Vc<Self>> {
+        Ok(Self {
             items,
-            chunk_groups,
+            chunk_groups: read_chunk_groups(chunk_groups_source).await?,
+            chunk_groups_source,
         }
-        .cell()
+        .cell())
     }
 }
 

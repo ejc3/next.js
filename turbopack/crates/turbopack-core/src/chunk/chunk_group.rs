@@ -634,7 +634,7 @@ async fn map_module_batch(
     if modified.into_inner() {
         Ok(ModuleBatch::new(
             modules.into_boxed_slice(),
-            batch_ref.chunk_groups.clone(),
+            batch_ref.chunk_groups_source,
         ))
     } else {
         Ok(batch)
@@ -685,7 +685,7 @@ async fn map_module_batch_group(
         .await?;
 
     if modified.into_inner() {
-        Ok(ModuleBatchGroup::new(items, group_ref.chunk_groups.clone()))
+        Ok(ModuleBatchGroup::new(items, group_ref.chunk_groups_source))
     } else {
         Ok(group)
     }

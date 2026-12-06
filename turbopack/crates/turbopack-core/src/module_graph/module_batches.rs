@@ -398,7 +398,8 @@ pub async fn compute_module_batches(
     let span = outer_span.clone();
     async move {
         let chunk_group_info = module_graph.chunk_group_info().await?;
-        let module_chunk_groups = chunk_group_info.module_chunk_groups.await?;
+        let module_chunk_groups_map = chunk_group_info.module_chunk_groups;
+        let module_chunk_groups = module_chunk_groups_map.await?;
         let chunk_groups = chunk_group_info.chunk_groups.await?;
         let collected_modules = module_graph.collected_modules().await?;
         let module_graph = module_graph.await?;
@@ -817,20 +818,27 @@ pub async fn compute_module_batches(
             .map(async |(i, pre_batch)| {
                 let mut modules = pre_batch.items.iter().filter_map(|item| {
                     if let PreBatchItem::ParallelModule(module) = item {
-                        ResolvedVc::try_downcast(*module)
+                        ResolvedVc::try_downcast::<Box<dyn ChunkableModule>>(*module)
+                            .map(|chunkable| (*module, chunkable))
                     } else {
                         None
                     }
                 });
-                let Some(first) = modules.next() else {
+                let Some((first_module, first)) = modules.next() else {
                     return Ok(ModuleOrBatch::None(i));
                 };
-                if let Some(second) = modules.next() {
+                if let Some((_, second)) = modules.next() {
                     let modules = [first, second]
                         .into_iter()
-                        .chain(modules)
+                        .chain(modules.map(|(_, chunkable)| chunkable))
                         .collect::<Box<[_]>>();
-                    let batch = ModuleBatch::new(modules, Some(pre_batch.chunk_groups.clone()));
+                    // The batch reads its chunk groups from its first module, see
+                    // `ChunkGroupsSource`.
+                    if module_chunk_groups.get(&first_module) != Some(&pre_batch.chunk_groups) {
+                        bail!("the first module of a batch is not in the chunk groups of the batch");
+                    }
+                    let batch =
+                        ModuleBatch::new(modules, Some((module_chunk_groups_map, first_module)));
                     Ok(ModuleOrBatch::Batch(batch.to_resolved().await?))
                 } else {
                     Ok(ModuleOrBatch::Module(ResolvedVc::upcast(first)))
@@ -839,7 +847,8 @@ pub async fn compute_module_batches(
             .try_join()
             .await?;
 
-        let batch_first_modules = pre_batches
+        let batch_first_modules: FxHashMap<ResolvedVc<ModuleBatch>, ResolvedVc<Box<dyn Module>>> =
+            pre_batches
             .batches
             .iter()
             .zip(&batches)
@@ -913,12 +922,32 @@ pub async fn compute_module_batches(
         let batch_groups = batch_groups
             .into_iter()
             .map(async |(key, items)| {
-                if items.len() == 1 {
-                    anyhow::Ok(Either::Left(std::iter::empty()))
-                } else {
-                    let batch_group = ModuleBatchGroup::new(items.clone(), (*key).clone())
-                        .to_resolved()
-                        .await?;
+                // The group is identified by its modules and batches. An item without chunkable
+                // modules (`ModuleOrBatch::None`) carries the index of its pre batch, which is not
+                // stable, and no reader of a batch group uses it.
+                let group_items = items
+                    .iter()
+                    .copied()
+                    .filter(|item| !matches!(item, ModuleOrBatch::None(_)))
+                    .collect::<Vec<_>>();
+                // The group reads its chunk groups from a module of its first item, see
+                // `ChunkGroupsSource`.
+                let source_module = group_items.first().and_then(|item| match item {
+                    ModuleOrBatch::Module(module) => Some(*module),
+                    ModuleOrBatch::Batch(batch) => batch_first_modules.get(batch).copied(),
+                    ModuleOrBatch::None(_) => None,
+                });
+                let Some(source_module) = source_module.filter(|_| items.len() > 1) else {
+                    return anyhow::Ok(Either::Left(std::iter::empty()));
+                };
+                if module_chunk_groups.get(&source_module) != Some(&*key) {
+                    bail!("the first item of a batch group is not in the chunk groups of the group");
+                }
+                {
+                    let batch_group =
+                        ModuleBatchGroup::new(group_items, (module_chunk_groups_map, source_module))
+                            .to_resolved()
+                            .await?;
                     Ok(Either::Right(
                         items.into_iter().map(move |item| (item, batch_group)),
                     ))
